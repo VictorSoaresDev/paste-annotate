@@ -1,0 +1,14 @@
+#!/bin/sh
+# Stop running helpers before the files go away. On GNOME Wayland the helper
+# removes its Ctrl+V shortcut from the user's settings when it gets SIGTERM.
+set -eu
+
+case "${1:-}" in
+    remove|upgrade|deconfigure)
+        if command -v pkill >/dev/null 2>&1; then
+            pkill -TERM -f '^(/usr/bin/)?python3 /usr/bin/paste-annotate( |$)' 2>/dev/null || true
+        fi
+        ;;
+esac
+
+exit 0
