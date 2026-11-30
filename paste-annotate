@@ -69,7 +69,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Gio", "2.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 try:
     gi.require_version("GdkX11", "3.0")
@@ -139,6 +139,12 @@ RevertToParent = 2
 PropertyNewValue = 0
 
 STRIP_MODS = LockMask | Mod2Mask | ButtonMask | GroupMask
+
+TOOLS = ("pen", "arrow", "circle", "text")
+# Text height in pixels per unit of line width, so the width slider sizes
+# text the same way it sizes strokes: width 8 gives 32 px text on screen.
+TEXT_SIZE_PER_WIDTH = 4.0
+TEXT_FONT_NAMES = ("DejaVuSans-Bold.ttf", "NotoSans-Bold.ttf", "LiberationSans-Bold.ttf", "Ubuntu-B.ttf")
 
 SWATCHES = (
     ("1", "Red", "#ff2b2b"),
@@ -224,7 +230,7 @@ def load_prefs() -> dict:
         width = int(data.get("width", 8))
     except (TypeError, ValueError):
         width = 8
-    tool = data.get("tool") if data.get("tool") in ("pen", "arrow", "circle") else "pen"
+    tool = data.get("tool") if data.get("tool") in TOOLS else "pen"
     return {"color": color, "width": max(2, min(36, width)), "tool": tool}
 
 
@@ -289,6 +295,7 @@ class Stroke:
     width: float
     points: list[tuple[float, float]] = field(default_factory=list)
     box: tuple[float, float, float, float] | None = None
+    text: str = ""
 
 
 def _fill(color: tuple[int, int, int]) -> tuple[int, int, int, int]:
@@ -329,9 +336,79 @@ def _draw_arrow(draw: ImageDraw.ImageDraw, x1, y1, x2, y2, fill, width: int) -> 
     draw.polygon([(x2, y2), (bx + px, by + py), (bx - px, by - py)], fill=fill)
 
 
+_FONT_PATH: list[str | None] = []
+_FONTS: dict[int, ImageFont.ImageFont | ImageFont.FreeTypeFont] = {}
+
+
+def _font_path() -> str | None:
+    if _FONT_PATH:
+        return _FONT_PATH[0]
+    found = None
+    for name in TEXT_FONT_NAMES:
+        try:
+            found = ImageFont.truetype(name, 12).path
+            break
+        except OSError:
+            continue
+    if found is None:
+        try:
+            import subprocess
+
+            out = subprocess.run(
+                ["fc-match", "-f", "%{file}", "sans:bold"],
+                capture_output=True, text=True, timeout=2, check=False,
+            ).stdout.strip()
+            if out:
+                ImageFont.truetype(out, 12)
+                found = out
+        except (OSError, subprocess.SubprocessError):
+            found = None
+    if found is None:
+        log("no TrueType font found; text uses Pillow's built-in font")
+    _FONT_PATH.append(found)
+    return found
+
+
+def text_font(size: int):
+    size = max(4, int(size))
+    font = _FONTS.get(size)
+    if font is None:
+        path = _font_path()
+        font = ImageFont.truetype(path, size) if path else ImageFont.load_default(size)
+        if len(_FONTS) > 64:
+            _FONTS.clear()
+        _FONTS[size] = font
+    return font
+
+
+def text_layout(stroke: Stroke, scale: float):
+    """Font, top-left origin and line spacing for a text stroke at this scale.
+
+    The click point marks the middle of the first line, like a text caret.
+    """
+    size = max(4, int(round(stroke.width * TEXT_SIZE_PER_WIDTH * scale)))
+    font = text_font(size)
+    x, y = stroke.box[0] * scale, stroke.box[1] * scale
+    return font, (x, y - size * 0.55), max(1, int(round(size * 0.2))), size
+
+
+def text_caret(stroke: Stroke, scale: float) -> tuple[float, float, float, float]:
+    font, (x, y), spacing, size = text_layout(stroke, scale)
+    lines = stroke.text.split("\n")
+    line_h = font.getbbox("A")[3] + spacing
+    cx = x + font.getlength(lines[-1]) + max(1, size * 0.06)
+    top = y + (len(lines) - 1) * line_h
+    return cx, top, cx, top + size * 1.05
+
+
 def draw_strokes(image: Image.Image, strokes: list[Stroke], scale: float) -> None:
     draw = ImageDraw.Draw(image)
     for stroke in strokes:
+        if stroke.tool == "text":
+            if stroke.box and stroke.text:
+                font, origin, spacing, _size = text_layout(stroke, scale)
+                draw.multiline_text(origin, stroke.text, font=font, fill=_fill(stroke.color), spacing=spacing)
+            continue
         width = max(1, int(round(stroke.width * scale)))
         fill = _fill(stroke.color)
         if stroke.tool == "pen" and stroke.points:
@@ -856,6 +933,11 @@ class Annotator:
         self.win.get_style_context().add_class("pa")
         self.win.connect("delete-event", self._on_delete)
         self.win.connect("key-press-event", self._on_key)
+        self.win.connect("key-release-event", self._on_key_release)
+        # Text input goes through an input method so dead keys and compose
+        # sequences (´ + a = á) work.
+        self.im = Gtk.IMMulticontext()
+        self.im.connect("commit", self._im_commit)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.win.add(outer)
@@ -908,6 +990,7 @@ class Annotator:
             ("pen", "Pen", "Freehand (P)"),
             ("arrow", "Arrow", "Arrow (A)"),
             ("circle", "Circle", "Circle (C). Hold Shift for a round circle."),
+            ("text", "Text", "Text (T). Click the image, then type. Enter finishes, Shift+Enter adds a line."),
         ):
             if group is None:
                 btn = Gtk.RadioButton.new_with_label(None, label)
@@ -969,7 +1052,7 @@ class Annotator:
         outer.pack_start(self.eb, False, False, 8)
 
         hint = Gtk.Label(
-            label="Drag to mark.   P pen   A arrow   C circle   1–7 color   [ ] width   Ctrl+Z undo   Enter pastes   Esc cancels"
+            label="Drag to mark.   P pen   A arrow   C circle   T text   1–7 color   [ ] width / text size   Ctrl+Z undo   Enter pastes   Esc cancels"
         )
         hint.set_halign(Gtk.Align.START)
         hint.get_style_context().add_class("pa-hint")
@@ -977,6 +1060,7 @@ class Annotator:
         self._mark_swatches()
         self._show_image(self.committed)
         self.win.show_all()
+        self.im.set_client_window(self.win.get_window())
         self._place()
         self.eb.grab_focus()
 
@@ -1011,8 +1095,15 @@ class Annotator:
             return 0
 
     def _crosshair(self, widget) -> None:
-        cursor = Gdk.Cursor.new_for_display(widget.get_display(), Gdk.CursorType.CROSSHAIR)
-        widget.get_window().set_cursor(cursor)
+        self._update_cursor()
+
+    def _update_cursor(self) -> None:
+        window = self.eb.get_window()
+        if window is None:
+            return
+        kind = Gdk.CursorType.XTERM if self.tool == "text" else Gdk.CursorType.CROSSHAIR
+        cursor = Gdk.Cursor.new_for_display(self.eb.get_display(), kind)
+        window.set_cursor(cursor)
         self._cursor = cursor
 
     def _mark_swatches(self) -> None:
@@ -1038,6 +1129,7 @@ class Annotator:
         self.color_btn.set_rgba(rgba)
         self._mark_swatches()
         self._remember()
+        self._restyle_text()
         self.eb.grab_focus()
 
     def _pick_custom(self, btn) -> None:
@@ -1046,19 +1138,26 @@ class Annotator:
         self.color_hex = f"#{self.color[0]:02x}{self.color[1]:02x}{self.color[2]:02x}"
         self._mark_swatches()
         self._remember()
+        self._restyle_text()
 
     def _width_changed(self, scale) -> None:
         self.width = int(round(scale.get_value()))
         self.width_value.set_text(str(self.width))
         self._remember()
+        self._restyle_text()
 
     def _tool_toggled(self, btn, tool: str) -> None:
         if btn.get_active():
+            if tool != "text":
+                self._finish_text()
             self.tool = tool
             self._remember()
+            self._update_cursor()
             self.eb.grab_focus()
 
     def set_tool(self, tool: str) -> None:
+        if tool != "text":
+            self._finish_text()
         self.tool = tool
         button = self.tool_buttons.get(tool)
         if button is not None:
@@ -1083,17 +1182,22 @@ class Annotator:
 
     def _press(self, _widget, event) -> bool:
         if event.button == 3:
-            self.active = None
-            self._queue_render()
+            self._drop_active()
             return True
         if event.button != 1:
             return False
+        self._finish_text()
         pt = self._image_point(event, False)
         if pt is None:
             return True
+        self.eb.grab_focus()
         self._grab_pointer(event)
         image_width = max(1.0, self.width / self.scale)
-        if self.tool == "pen":
+        if self.tool == "text":
+            self.active = Stroke("text", self.color, image_width, [], (pt[0], pt[1], pt[0], pt[1]))
+            self.im.focus_in()
+            self.im.reset()
+        elif self.tool == "pen":
             self.active = Stroke("pen", self.color, image_width, [pt])
         else:
             self.active = Stroke(self.tool, self.color, image_width, [], (pt[0], pt[1], pt[0], pt[1]))
@@ -1106,7 +1210,9 @@ class Annotator:
         pt = self._image_point(event, True)
         if pt is None:
             return True
-        if self.active.tool == "pen":
+        if self.active.tool == "text":
+            self.active.box = (pt[0], pt[1], pt[0], pt[1])
+        elif self.active.tool == "pen":
             last = self.active.points[-1]
             if abs(last[0] - pt[0]) + abs(last[1] - pt[1]) >= 0.4:
                 self.active.points.append(pt)
@@ -1125,6 +1231,8 @@ class Annotator:
         self._ungrab_pointer()
         if event.button != 1 or self.active is None:
             return False
+        if self.active.tool == "text":
+            return True  # stays open for typing
         stroke = self.active
         self.active = None
         keep = False
@@ -1181,6 +1289,10 @@ class Annotator:
         frame = self.committed.copy()
         if self.active is not None:
             draw_strokes(frame, [self.active], self.scale)
+            if self.active.tool == "text":
+                x1, y1, x2, y2 = text_caret(self.active, self.scale)
+                caret_w = max(2, int(round(self.width * TEXT_SIZE_PER_WIDTH / 14)))
+                ImageDraw.Draw(frame).line((x1, y1, x2, y2), fill=_fill(self.active.color), width=caret_w)
         return frame
 
     def _queue_render(self) -> None:
@@ -1203,13 +1315,14 @@ class Annotator:
     def _on_key(self, _widget, event) -> bool:
         key = event.keyval
         ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        if self._typing():
+            return self._text_key(event, key, ctrl)
         if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             self.paste()
             return True
         if key == Gdk.KEY_Escape:
             if self.active is not None:
-                self.active = None
-                self._queue_render()
+                self._drop_active()
             else:
                 self.cancel()
             return True
@@ -1228,6 +1341,9 @@ class Annotator:
         if name in ("c", "C"):
             self.set_tool("circle")
             return True
+        if name in ("t", "T"):
+            self.set_tool("text")
+            return True
         for key_name, _label, hx in SWATCHES:
             if name == key_name:
                 self._pick_swatch(None, hx)
@@ -1240,9 +1356,87 @@ class Annotator:
             return True
         return False
 
+    # Text tool. The text being typed is self.active until Enter, a click
+    # elsewhere, a tool change, or Paste commits it.
+
+    def _typing(self) -> bool:
+        return self.active is not None and self.active.tool == "text"
+
+    def _text_key(self, event, key: int, ctrl: bool) -> bool:
+        stroke = self.active
+        if key == Gdk.KEY_Escape:
+            self._drop_active()
+            return True
+        if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            if ctrl:
+                self.paste()
+            elif event.state & Gdk.ModifierType.SHIFT_MASK:
+                self._insert_text("\n")
+            else:
+                self._finish_text()
+            return True
+        if ctrl:
+            if key in (Gdk.KEY_z, Gdk.KEY_Z):
+                self.undo()
+            return True
+        if self.im.filter_keypress(event):
+            return True
+        if key == Gdk.KEY_BackSpace:
+            if stroke.text:
+                stroke.text = stroke.text[:-1]
+                self._queue_render()
+            return True
+        char = chr(Gdk.keyval_to_unicode(key) or 0)
+        if char.isprintable() and char:
+            self._insert_text(char)
+        return True
+
+    def _on_key_release(self, _widget, event) -> bool:
+        if self._typing():
+            return bool(self.im.filter_keypress(event))
+        return False
+
+    def _im_commit(self, _im, text: str) -> None:
+        if self._typing():
+            self._insert_text(text)
+
+    def _insert_text(self, text: str) -> None:
+        if not self._typing():
+            return
+        clean = "".join(ch for ch in text if ch == "\n" or ch.isprintable())
+        if clean:
+            self.active.text += clean
+            self._queue_render()
+
+    def _restyle_text(self) -> None:
+        if self._typing():
+            self.active.color = self.color
+            self.active.width = max(1.0, self.width / self.scale)
+            self._queue_render()
+
+    def _finish_text(self) -> None:
+        if not self._typing():
+            return
+        stroke = self.active
+        self.active = None
+        self.im.focus_out()
+        self.im.reset()
+        if stroke.text.strip():
+            stroke.text = stroke.text.rstrip("\n")
+            self.strokes.append(stroke)
+            self._rebuild_committed()
+        self._queue_render()
+
+    def _drop_active(self) -> None:
+        if self._typing():
+            self.im.focus_out()
+            self.im.reset()
+        self.active = None
+        self._queue_render()
+
     def undo(self) -> None:
         if self.active is not None:
-            self.active = None
+            self._drop_active()
         elif self.strokes:
             self.strokes.pop()
             self._rebuild_committed()
@@ -1251,6 +1445,7 @@ class Annotator:
     def paste(self) -> None:
         if self._closed:
             return
+        self._finish_text()
         image = self.original.copy()
         draw_strokes(image, self.strokes, 1.0)
         self._shutdown()
@@ -2245,6 +2440,101 @@ def _test_draw(failures: list[str]) -> None:
     _assert(blue_near(40, 23), "circle edge is blue", failures)
     _assert(green_near(40, 76), "pen stroke is green", failures)
 
+    text_img = Image.new("RGBA", (200, 80), (255, 255, 255, 255))
+    small = Stroke("text", (255, 0, 0), 4, [], (10, 30, 10, 30), "Hi")
+    big = Stroke("text", (255, 0, 0), 8, [], (10, 30, 10, 30), "Hi")
+    draw_strokes(text_img, [small], 1)
+    red_small = sum(1 for p in _pixels(text_img) if p[0] > 200 and p[1] < 80)
+    text_img = Image.new("RGBA", (200, 80), (255, 255, 255, 255))
+    draw_strokes(text_img, [big], 1)
+    red_big = sum(1 for p in _pixels(text_img) if p[0] > 200 and p[1] < 80)
+    _assert(red_small > 20, f"text is drawn in the stroke color ({red_small} px)", failures)
+    _assert(red_big > red_small * 2.5, f"text grows with the width slider ({red_small} -> {red_big} px)", failures)
+
+
+_KEEP_EVENTS: list = []
+
+
+def _pixels(image: Image.Image):
+    flat = getattr(image, "get_flattened_data", None)
+    return flat() if flat else image.getdata()
+
+
+def _key_event(ui, keyval: int, state=0):
+    event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+    event.key.window = ui.win.get_window()
+    event.key.keyval = keyval
+    event.key.state = Gdk.ModifierType(state)
+    event.key.time = Gtk.get_current_event_time()
+    display = Gdk.Display.get_default()
+    keys = Gdk.Keymap.get_for_display(display).get_entries_for_keyval(keyval)
+    if keys[0] and keys[1]:
+        event.key.hardware_keycode = keys[1][0].keycode
+    seat = display.get_default_seat()
+    if seat is not None and seat.get_keyboard() is not None:
+        event.set_device(seat.get_keyboard())
+    _KEEP_EVENTS.append(event)  # the EventKey view points into this event
+    return event.key
+
+
+def _test_text_tool(failures: list[str]) -> None:
+    """Type into the marker with real key events, through the input method."""
+    result: dict = {}
+    try:
+        saved_prefs = PREFS_PATH.read_bytes()
+    except OSError:
+        saved_prefs = None
+    base = Image.new("RGBA", (300, 160), (255, 255, 255, 255))
+    prefs = {"color": "#ff2b2b", "width": 8, "tool": "text"}
+    ui = Annotator(base, prefs, lambda img: result.setdefault("image", img), lambda: result.setdefault("cancel", 1))
+    try:
+        while Gtk.events_pending():
+            Gtk.main_iteration_do(False)
+        ui.scale = 1.0
+        _assert(ui.tool == "text", "text tool can be selected", failures)
+        # A click on the image starts a text at that point.
+        ui.active = Stroke("text", ui.color, ui.width / ui.scale, [], (40, 60, 40, 60))
+        ui.im.focus_in()
+
+        def press(keyval: int, state=0) -> None:
+            # Input methods such as IBus answer asynchronously.
+            ui._on_key(ui.win, _key_event(ui, keyval, state))
+            end = time.monotonic() + 0.12
+            while time.monotonic() < end:
+                while Gtk.events_pending():
+                    Gtk.main_iteration_do(False)
+                time.sleep(0.005)
+
+        for keyval in (Gdk.KEY_O, Gdk.KEY_l, Gdk.KEY_dead_acute, Gdk.KEY_a, Gdk.KEY_space, Gdk.KEY_x):
+            press(keyval)
+        press(Gdk.KEY_BackSpace)
+        _assert(ui.active is not None and ui.active.text == "Olá ", f"typing with a dead key ({ui.active.text if ui.active else None!r})", failures)
+        press(Gdk.KEY_p)
+        _assert(ui.tool == "text", "letters type text instead of switching tools", failures)
+        ui._pick_swatch(None, "#2f80ff")
+        _assert(ui.active is not None and ui.active.color == (47, 128, 255), "color change applies to the text being typed", failures)
+        ui.set_width(12)
+        _assert(ui.active is not None and abs(ui.active.width - 12) < 0.01, "width slider resizes the text being typed", failures)
+        press(Gdk.KEY_Return)
+        _assert(ui.active is None and len(ui.strokes) == 1, "Enter finishes the text", failures)
+        _assert(not result, "Enter while typing does not paste", failures)
+        press(Gdk.KEY_Return)
+        image = result.get("image")
+        _assert(image is not None, "second Enter pastes", failures)
+        if image is not None:
+            blue = sum(1 for p in _pixels(image) if p[2] > 200 and p[0] < 90)
+            _assert(blue > 100, f"pasted image has the blue text ({blue} px)", failures)
+            image.save("/tmp/paste-annotate-text.png")
+    finally:
+        if not ui._closed:
+            ui.cancel()
+        while Gtk.events_pending():
+            Gtk.main_iteration_do(False)
+        if saved_prefs is None:
+            PREFS_PATH.unlink(missing_ok=True)
+        else:
+            PREFS_PATH.write_bytes(saved_prefs)
+
 
 class _FakeKeyboard:
     """Stands in for the portal so the self-test types nothing into the desktop."""
@@ -2285,6 +2575,7 @@ def run_wayland_self_test(failures: list[str]) -> int:
         print("FAIL the helper is running; stop it first with paste-annotate --stop", flush=True)
         return 1
     Gtk.init([])
+    _test_text_tool(failures)
     x = X11()
     x.open()
     shortcut = GnomeShortcut(trigger_command())
@@ -2419,6 +2710,7 @@ def run_self_test() -> int:
     copyq = subprocess.run(["copyq", "disable"], check=False)
     print("copyq disable", copyq.returncode, flush=True)
     Gtk.init([])
+    _test_text_tool(failures)
     x = X11()
     holder = {"x": x}
     result = {"code": 1}
