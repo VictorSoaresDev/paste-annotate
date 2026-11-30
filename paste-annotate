@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Ctrl+V of an image-only clipboard opens a marker. Text pastes are replayed."""
+"""Ctrl+V of an image-only clipboard opens a marker. Text pastes are replayed.
+
+Xorg: Ctrl+V is grabbed on the root window and replayed with XTest.
+
+GNOME on Wayland: no client can grab keys there, so a GNOME custom shortcut
+owns Ctrl+V, and only while the clipboard holds an image. Text pastes never
+reach this helper. The shortcut runs `paste-annotate --trigger`, which signals
+the running helper. The marked image is typed in with Ctrl+V through the
+RemoteDesktop portal. GNOME asks for that permission once.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +20,7 @@ import json
 import math
 import os
 import select
+import shlex
 import signal
 import struct
 import sys
@@ -20,6 +30,36 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 
+MEDIA_KEYS_SCHEMA = "org.gnome.settings-daemon.plugins.media-keys"
+KEYBINDING_SCHEMA = MEDIA_KEYS_SCHEMA + ".custom-keybinding"
+KEYBINDING_PATH = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/paste-annotate/"
+CTRL_V_ACCEL = "<Control>v"
+
+
+def _fast_trigger() -> None:
+    """Handle --trigger before GTK loads. GNOME runs it on every armed Ctrl+V."""
+    if sys.argv[1:] != ["--trigger"]:
+        return
+    lock = Path.home() / ".local/share/paste-annotate/instance.lock"
+    try:
+        pid = int(lock.read_text(encoding="utf-8").strip())
+        if pid != os.getpid() and b"paste-annotate" in Path(f"/proc/{pid}/cmdline").read_bytes():
+            os.kill(pid, signal.SIGUSR1)
+            raise SystemExit(0)
+    except (OSError, ValueError):
+        pass
+    # No helper is running, so nothing would paste. Release Ctrl+V for apps.
+    import subprocess
+
+    subprocess.run(
+        ["gsettings", "set", f"{KEYBINDING_SCHEMA}:{KEYBINDING_PATH}", "binding", ""],
+        check=False,
+    )
+    raise SystemExit(1)
+
+
+_fast_trigger()
+
 os.environ.setdefault("GDK_BACKEND", "x11")
 
 import gi
@@ -27,8 +67,27 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+gi.require_version("Gio", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
 from PIL import Image, ImageDraw, ImageOps
+
+try:
+    gi.require_version("GdkX11", "3.0")
+    from gi.repository import GdkX11
+except (ImportError, ValueError):
+    GdkX11 = None
+
+try:
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix
+
+    def unix_signal_add(signum, handler):
+        return GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signum, handler)
+
+except (ImportError, ValueError):
+
+    def unix_signal_add(signum, handler):
+        return GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, handler)
 
 # Hot path budget. Every plain Ctrl+V waits at most this long for the
 # clipboard's type list, then the key is replayed. Image bytes are read
@@ -42,6 +101,15 @@ STATE_DIR = HOME / ".local/share/paste-annotate"
 LOG_PATH = STATE_DIR / "paste-annotate.log"
 LOCK_PATH = STATE_DIR / "instance.lock"
 PREFS_PATH = HOME / ".config/paste-annotate/prefs.json"
+PORTAL_TOKEN_PATH = STATE_DIR / "remote-desktop.token"
+
+# Wayland: time for focus to return to the app and for GNOME to drop the
+# Ctrl+V shortcut before Ctrl+V is typed. The portal session is closed after
+# this long without use, which also clears GNOME's remote-control indicator.
+WAYLAND_DELIVER_DELAY_MS = 180
+PORTAL_IDLE_CLOSE_S = 4
+KEYSYM_CONTROL_L = 0xFFE3
+KEYSYM_V = 0x0076
 
 KeyPress = 2
 KeyRelease = 3
@@ -924,11 +992,23 @@ class Annotator:
         x = ox + max(0, (mw - w) // 2)
         y = oy + max(0, (mh - h) // 2)
         self.win.move(x, y)
-        if self.user_time:
-            self.win.present_with_time(self.user_time)
+        stamp = self.user_time or self._server_time()
+        if stamp:
+            self.win.present_with_time(stamp)
         else:
             self.win.present()
         self.eb.grab_focus()
+
+    def _server_time(self) -> int:
+        # Without a key event of our own (Wayland), a fresh server time tells
+        # the window manager this window follows the user's last input.
+        gdk_win = self.win.get_window()
+        if GdkX11 is None or gdk_win is None or not isinstance(gdk_win, GdkX11.X11Window):
+            return 0
+        try:
+            return int(GdkX11.x11_get_server_time(gdk_win))
+        except Exception:
+            return 0
 
     def _crosshair(self, widget) -> None:
         cursor = Gdk.Cursor.new_for_display(widget.get_display(), Gdk.CursorType.CROSSHAIR)
@@ -1230,8 +1310,8 @@ class Controller:
         # XFlush can pull events into the Xlib queue without the fd staying
         # readable, so the io watch never wakes. A short poll drains those.
         GLib.timeout_add(15, self._backup_suck)
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._quit)
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._quit)
+        unix_signal_add(signal.SIGTERM, self._quit)
+        unix_signal_add(signal.SIGINT, self._quit)
 
     def _quit(self) -> bool:
         self.x.ungrab()
@@ -1547,6 +1627,462 @@ class Controller:
         return False
 
 
+# --- GNOME Wayland -------------------------------------------------------
+
+
+def is_wayland_session() -> bool:
+    kind = os.environ.get("XDG_SESSION_TYPE", "").lower()
+    if kind:
+        return kind == "wayland"
+    return bool(os.environ.get("WAYLAND_DISPLAY"))
+
+
+def is_gnome_desktop() -> bool:
+    desktops = os.environ.get("XDG_CURRENT_DESKTOP", "")
+    return any(part.strip().lower() == "gnome" for part in desktops.split(":"))
+
+
+def gnome_shortcuts_available() -> bool:
+    source = Gio.SettingsSchemaSource.get_default()
+    if source is None:
+        return False
+    return all(source.lookup(name, True) is not None for name in (MEDIA_KEYS_SCHEMA, KEYBINDING_SCHEMA))
+
+
+class GnomeShortcut:
+    """A GNOME custom shortcut that binds Ctrl+V to `paste-annotate --trigger`.
+
+    It is armed only while the clipboard holds an image, so text pastes and
+    terminals never see it. It is removed when the helper exits.
+    """
+
+    def __init__(self, command: str) -> None:
+        self.command = command
+        self.media = Gio.Settings.new(MEDIA_KEYS_SCHEMA)
+        self.entry = Gio.Settings.new_with_path(KEYBINDING_SCHEMA, KEYBINDING_PATH)
+        self.armed: bool | None = None
+
+    def install(self) -> None:
+        self.entry.set_string("name", "Paste Annotate (managed by paste-annotate)")
+        self.entry.set_string("command", self.command)
+        self.entry.set_string("binding", "")
+        paths = list(self.media.get_strv("custom-keybindings"))
+        if KEYBINDING_PATH not in paths:
+            paths.append(KEYBINDING_PATH)
+            self.media.set_strv("custom-keybindings", paths)
+        Gio.Settings.sync()
+        self.armed = False
+        log(f"GNOME shortcut installed ({self.command})")
+
+    def arm(self, on: bool) -> None:
+        if self.armed == on:
+            return
+        self.entry.set_string("binding", CTRL_V_ACCEL if on else "")
+        Gio.Settings.sync()
+        self.armed = on
+        log("Ctrl+V shortcut " + ("armed (image on clipboard)" if on else "released"))
+
+    def remove(self) -> None:
+        remove_gnome_shortcut(self.media, self.entry)
+        self.armed = None
+
+
+def remove_gnome_shortcut(media=None, entry=None) -> None:
+    if media is None:
+        if not gnome_shortcuts_available():
+            return
+        media = Gio.Settings.new(MEDIA_KEYS_SCHEMA)
+        entry = Gio.Settings.new_with_path(KEYBINDING_SCHEMA, KEYBINDING_PATH)
+    entry.set_string("binding", "")
+    paths = [p for p in media.get_strv("custom-keybindings") if p != KEYBINDING_PATH]
+    if len(paths) != len(media.get_strv("custom-keybindings")):
+        media.set_strv("custom-keybindings", paths)
+    for key in ("name", "command", "binding"):
+        entry.reset(key)
+    Gio.Settings.sync()
+
+
+PORTAL_BUS = "org.freedesktop.portal.Desktop"
+PORTAL_PATH = "/org/freedesktop/portal/desktop"
+PORTAL_RD = "org.freedesktop.portal.RemoteDesktop"
+
+
+class PortalKeyboard:
+    """Types Ctrl+V through the RemoteDesktop portal (keyboard only).
+
+    GNOME asks once; the restore token it hands back lets later sessions start
+    without a dialog. A session is opened when a paste needs it and closed a
+    few seconds later, so the remote-control indicator does not linger.
+    """
+
+    def __init__(self) -> None:
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.sender = self.bus.get_unique_name().lstrip(":").replace(".", "_")
+        self.session: str | None = None
+        self.starting = False
+        self.waiters: list = []
+        self.counter = 0
+        self.close_timer = 0
+        self.closed_sub = 0
+        self.fresh = False
+
+    def available(self) -> bool:
+        try:
+            reply = self.bus.call_sync(
+                PORTAL_BUS, PORTAL_PATH, "org.freedesktop.DBus.Properties", "Get",
+                GLib.Variant("(ss)", (PORTAL_RD, "version")),
+                GLib.VariantType("(v)"), Gio.DBusCallFlags.NONE, 2000, None,
+            )
+            return int(reply.unpack()[0]) >= 1
+        except GLib.Error as exc:
+            log(f"RemoteDesktop portal missing: {exc.message}")
+            return False
+
+    def _token(self, kind: str) -> str:
+        self.counter += 1
+        return f"paste_annotate_{kind}_{os.getpid()}_{self.counter}"
+
+    def _request(self, method: str, args: list, options: dict, on_done) -> None:
+        """Call a portal method and pass its Response (code, results) to on_done."""
+        token = self._token("req")
+        options = dict(options)
+        options["handle_token"] = GLib.Variant("s", token)
+        path = f"/org/freedesktop/portal/desktop/request/{self.sender}/{token}"
+        sub = {"id": 0, "done": False}
+
+        def finish(code: int, results: dict) -> None:
+            if sub["done"]:
+                return
+            sub["done"] = True
+            if sub["id"]:
+                self.bus.signal_unsubscribe(sub["id"])
+            on_done(code, results)
+
+        def on_response(_conn, _sender, _path, _iface, _signal, params) -> None:
+            code, results = params.unpack()
+            finish(int(code), results)
+
+        sub["id"] = self.bus.signal_subscribe(
+            PORTAL_BUS, "org.freedesktop.portal.Request", "Response", path, None,
+            Gio.DBusSignalFlags.NONE, on_response,
+        )
+        signature = "(" + "".join(sig for sig, _ in args) + "a{sv})"
+        values = tuple(value for _, value in args) + (options,)
+
+        def on_called(conn, result) -> None:
+            try:
+                conn.call_finish(result)
+            except GLib.Error as exc:
+                log(f"portal {method} failed: {exc.message}")
+                finish(2, {})
+
+        self.bus.call(
+            PORTAL_BUS, PORTAL_PATH, PORTAL_RD, method, GLib.Variant(signature, values),
+            GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE, -1, None, on_called,
+        )
+
+    def with_session(self, callback) -> None:
+        """Run callback(ok) once a keyboard session is ready (or has failed)."""
+        if self.session:
+            self._touch()
+            callback(True)
+            return
+        self.waiters.append(callback)
+        if self.starting:
+            return
+        self.starting = True
+        options = {"session_handle_token": GLib.Variant("s", self._token("session"))}
+        self._request("CreateSession", [], options, self._created)
+
+    def _created(self, code: int, results: dict) -> None:
+        handle = results.get("session_handle") if code == 0 else None
+        if not handle:
+            log(f"portal CreateSession refused (code {code})")
+            self._finish(False)
+            return
+        self.session = str(handle)
+        self.closed_sub = self.bus.signal_subscribe(
+            PORTAL_BUS, "org.freedesktop.portal.Session", "Closed", self.session, None,
+            Gio.DBusSignalFlags.NONE, self._on_closed,
+        )
+        options = {
+            "types": GLib.Variant("u", 1),  # keyboard
+            "persist_mode": GLib.Variant("u", 2),  # until revoked
+        }
+        token = self._saved_token()
+        if token:
+            options["restore_token"] = GLib.Variant("s", token)
+        self._request("SelectDevices", [("o", self.session)], options, self._selected)
+
+    def _selected(self, code: int, _results: dict) -> None:
+        if code != 0 or not self.session:
+            log(f"portal SelectDevices refused (code {code})")
+            self._finish(False)
+            return
+        self._request("Start", [("o", self.session), ("s", "")], {}, self._started)
+
+    def _started(self, code: int, results: dict) -> None:
+        if code != 0 or not self.session:
+            log("portal Start " + ("was denied" if code == 1 else f"failed (code {code})"))
+            if code == 1:
+                PORTAL_TOKEN_PATH.unlink(missing_ok=True)
+            self._finish(False)
+            return
+        token = results.get("restore_token")
+        if token:
+            self._save_token(str(token))
+        if not int(results.get("devices", 0)) & 1:
+            log("portal session has no keyboard")
+            self._finish(False)
+            return
+        log("portal keyboard session ready")
+        self.fresh = True
+        self._finish(True)
+
+    def _finish(self, ok: bool) -> None:
+        self.starting = False
+        if not ok:
+            self.close()
+        else:
+            self._touch()
+        waiters, self.waiters = self.waiters, []
+        for callback in waiters:
+            try:
+                callback(ok)
+            except Exception:
+                log("portal callback failed\n" + traceback.format_exc())
+
+    def _on_closed(self, *_args) -> None:
+        log("portal session closed by the desktop")
+        self._forget()
+
+    def _touch(self) -> None:
+        if self.close_timer:
+            GLib.source_remove(self.close_timer)
+        self.close_timer = GLib.timeout_add_seconds(PORTAL_IDLE_CLOSE_S, self._idle_close)
+
+    def _idle_close(self) -> bool:
+        self.close_timer = 0
+        self.close()
+        return False
+
+    def _forget(self) -> None:
+        if self.closed_sub:
+            self.bus.signal_unsubscribe(self.closed_sub)
+            self.closed_sub = 0
+        if self.close_timer:
+            GLib.source_remove(self.close_timer)
+            self.close_timer = 0
+        self.session = None
+
+    def close(self) -> None:
+        session = self.session
+        self._forget()
+        if not session:
+            return
+        try:
+            self.bus.call_sync(
+                PORTAL_BUS, session, "org.freedesktop.portal.Session", "Close",
+                None, None, Gio.DBusCallFlags.NONE, 1000, None,
+            )
+        except GLib.Error:
+            pass
+
+    def type_ctrl_v(self) -> bool:
+        if not self.session:
+            return False
+        try:
+            for keysym, state in (
+                (KEYSYM_CONTROL_L, 1),
+                (KEYSYM_V, 1),
+                (KEYSYM_V, 0),
+                (KEYSYM_CONTROL_L, 0),
+            ):
+                self.bus.call_sync(
+                    PORTAL_BUS, PORTAL_PATH, PORTAL_RD, "NotifyKeyboardKeysym",
+                    GLib.Variant("(oa{sv}iu)", (self.session, {}, keysym, state)),
+                    None, Gio.DBusCallFlags.NONE, 1000, None,
+                )
+        except GLib.Error as exc:
+            log(f"portal key injection failed: {exc.message}")
+            self.close()
+            return False
+        self._touch()
+        return True
+
+    def _saved_token(self) -> str:
+        try:
+            return PORTAL_TOKEN_PATH.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
+    def _save_token(self, token: str) -> None:
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = PORTAL_TOKEN_PATH.with_suffix(".tmp")
+            tmp.write_text(token, encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            tmp.replace(PORTAL_TOKEN_PATH)
+        except OSError as exc:
+            log(f"portal token not saved: {exc}")
+
+
+class WaylandController(Controller):
+    """GNOME Wayland flow.
+
+    The clipboard is read through Xwayland, which GNOME keeps in sync. A GNOME
+    shortcut takes Ctrl+V only while that clipboard holds an image. When it
+    fires, the marker opens. Paste puts the marked image on the clipboard,
+    releases the shortcut, and types Ctrl+V into the app that had focus.
+    """
+
+    def __init__(self, x: X11, shortcut: GnomeShortcut, keyboard: PortalKeyboard) -> None:
+        super().__init__(x)
+        self.shortcut = shortcut
+        self.keyboard = keyboard
+        self._arm_queued = False
+        self._deliver_gen = 0
+        self._retypes = 0
+
+    def start(self) -> None:
+        super().start()
+        unix_signal_add(signal.SIGUSR1, self._on_trigger)
+        self.clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        self.clip.connect("owner-change", lambda *_a: self._queue_arm())
+        self._queue_arm()
+
+    def _quit(self) -> bool:
+        try:
+            self.shortcut.remove()
+        except Exception:
+            log("shortcut removal failed\n" + traceback.format_exc())
+        self.keyboard.close()
+        Gtk.main_quit()
+        return False
+
+    # Arming follows the clipboard: armed for an image, released otherwise.
+
+    def _queue_arm(self, delay_ms: int = 0) -> None:
+        if self._arm_queued:
+            return
+        self._arm_queued = True
+
+        def run() -> bool:
+            self._arm_queued = False
+            if self._selecting or self._in_x:
+                self._queue_arm(30)
+            else:
+                self._refresh_arm()
+            return False
+
+        if delay_ms:
+            GLib.timeout_add(delay_ms, run)
+        else:
+            GLib.idle_add(run)
+
+    def _refresh_arm(self) -> None:
+        if self.ui is not None or self.opening or self.delivering:
+            self.shortcut.arm(False)
+            return
+        try:
+            names = self._target_names(time.monotonic() + 0.3)
+        except Exception:
+            log("clipboard check failed\n" + traceback.format_exc())
+            names = []
+        self.shortcut.arm(classify_names(names) == "image")
+
+    # The shortcut fired.
+
+    def _on_trigger(self) -> bool:
+        if self.delivering:
+            # The Ctrl+V we typed reached our own shortcut before GNOME
+            # released it. Type it again a little later.
+            if self._retypes < 3:
+                self._retypes += 1
+                log("typed Ctrl+V came back through the shortcut; retrying")
+                self.shortcut.arm(False)
+                self._schedule_type(150)
+            return True
+        if self.opening or self.ui is not None:
+            if self.ui is not None:
+                self.ui.win.present()
+            return True
+        if self._selecting or self._in_x:
+            GLib.timeout_add(20, lambda: self._on_trigger() and False)
+            return True
+        try:
+            names = self._target_names(time.monotonic() + 0.3)
+        except Exception:
+            log("clipboard check failed\n" + traceback.format_exc())
+            names = []
+        self.saved_window = 0
+        self.saved_time = 0
+        if classify_names(names) != "image":
+            log("Ctrl+V shortcut fired without an image; passing it on")
+            self._deliver_current()
+            return True
+        self.opening = True
+        self.shortcut.arm(False)
+        mime = choose_mime(names)
+        log(f"image paste intercepted ({mime or 'image'})")
+        GLib.idle_add(self._open_editor, mime)
+        return True
+
+    def _cancelled(self) -> None:
+        super()._cancelled()
+        self._queue_arm(100)
+
+    # Typing Ctrl+V into the app that has focus again.
+
+    def _deliver_current(self) -> None:
+        self.delivering = True
+        self._retypes = 0
+        self.shortcut.arm(False)
+        self._schedule_type(WAYLAND_DELIVER_DELAY_MS)
+
+    def _schedule_type(self, delay_ms: int) -> None:
+        self._deliver_gen += 1
+        gen = self._deliver_gen
+
+        def ready(ok: bool) -> None:
+            if gen != self._deliver_gen:
+                return
+            if ok:
+                # A session that just started needs a moment for its device.
+                wait = 120 if self.keyboard.fresh else 0
+                self.keyboard.fresh = False
+                GLib.timeout_add(wait, lambda: self._type_now(gen) and False)
+            else:
+                log("portal keyboard unavailable; trying XTest through Xwayland")
+                try:
+                    self.x.send_paste()
+                except Exception:
+                    log("XTest paste failed\n" + traceback.format_exc())
+                GLib.timeout_add(450, lambda: self._end_deliver_gen(gen))
+
+        GLib.timeout_add(delay_ms, lambda: self.keyboard.with_session(ready) and False)
+
+    def _type_now(self, gen: int) -> None:
+        if gen != self._deliver_gen:
+            return
+        if not self.keyboard.type_ctrl_v():
+            log("Ctrl+V was not typed")
+        GLib.timeout_add(450, lambda: self._end_deliver_gen(gen))
+
+    def _end_deliver_gen(self, gen: int) -> bool:
+        if gen == self._deliver_gen:
+            self.delivering = False
+            self._queue_arm()
+        return False
+
+
+def trigger_command() -> str:
+    path = os.path.realpath(sys.argv[0]) if sys.argv and sys.argv[0] else "/usr/bin/paste-annotate"
+    if not os.access(path, os.X_OK):
+        path = "/usr/bin/paste-annotate"
+    return shlex.join([path, "--trigger"])
+
+
 def acquire_lock():
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     fh = open(LOCK_PATH, "a+")
@@ -1590,10 +2126,27 @@ def stop_running() -> bool:
     return True
 
 
+def wayland_problem() -> str | None:
+    """Why this Wayland session cannot be served, or None if it can."""
+    if not os.environ.get("DISPLAY"):
+        return "this Wayland session has no Xwayland (DISPLAY is unset)"
+    if not is_gnome_desktop():
+        return "on Wayland only GNOME is supported (XDG_CURRENT_DESKTOP={})".format(
+            os.environ.get("XDG_CURRENT_DESKTOP", "")
+        )
+    if not gnome_shortcuts_available():
+        return "GNOME custom shortcut settings are missing (gnome-settings-daemon)"
+    return None
+
+
 def run_daemon() -> int:
-    if os.environ.get("XDG_SESSION_TYPE") == "wayland" and not os.environ.get("DISPLAY"):
-        log("this session is Wayland without X11; not starting")
-        return 1
+    wayland = is_wayland_session()
+    if wayland:
+        problem = wayland_problem()
+        if problem:
+            log(problem + "; not starting")
+            print(f"paste-annotate: {problem}", file=sys.stderr, flush=True)
+            return 1
     lock = acquire_lock()
     if lock is None:
         print("paste-annotate is already running", flush=True)
@@ -1602,11 +2155,27 @@ def run_daemon() -> int:
     x = X11()
     x.open()
     install_x11(x)
-    x.grab()
-    app = Controller(x)
-    app.start()
-    print("Paste Annotate is watching Ctrl+V. Text pastes go through. An image opens the marker.", flush=True)
-    log("ready")
+    if wayland:
+        shortcut = GnomeShortcut(trigger_command())
+        shortcut.install()
+        atexit.register(shortcut.remove)
+        keyboard = PortalKeyboard()
+        if not keyboard.available():
+            log("no RemoteDesktop portal; pastes will try XTest through Xwayland")
+        app = WaylandController(x, shortcut, keyboard)
+        app.start()
+        print(
+            "Paste Annotate is running on GNOME Wayland. Ctrl+V of an image opens the marker; "
+            "other pastes are untouched.",
+            flush=True,
+        )
+        log("ready (GNOME Wayland)")
+    else:
+        x.grab()
+        app = Controller(x)
+        app.start()
+        print("Paste Annotate is watching Ctrl+V. Text pastes go through. An image opens the marker.", flush=True)
+        log("ready")
     if not sys.stdin.isatty():
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
     Gtk.main()
@@ -1677,13 +2246,174 @@ def _test_draw(failures: list[str]) -> None:
     _assert(green_near(40, 76), "pen stroke is green", failures)
 
 
+class _FakeKeyboard:
+    """Stands in for the portal so the self-test types nothing into the desktop."""
+
+    def __init__(self, shortcut: GnomeShortcut) -> None:
+        self.shortcut = shortcut
+        self.typed = 0
+        self.armed_while_typing = False
+        self.fresh = False
+
+    def available(self) -> bool:
+        return True
+
+    def with_session(self, callback) -> None:
+        callback(True)
+
+    def type_ctrl_v(self) -> bool:
+        self.typed += 1
+        self.armed_while_typing = self.armed_while_typing or bool(self.shortcut.armed)
+        return True
+
+    def close(self) -> None:
+        pass
+
+
+def _gsettings_binding() -> str:
+    entry = Gio.Settings.new_with_path(KEYBINDING_SCHEMA, KEYBINDING_PATH)
+    return entry.get_string("binding")
+
+
+def run_wayland_self_test(failures: list[str]) -> int:
+    problem = wayland_problem()
+    if problem:
+        print("FAIL", problem, flush=True)
+        return 1
+    pid = read_pid()
+    if pid and pid_is_ours(pid) and pid != os.getpid():
+        print("FAIL the helper is running; stop it first with paste-annotate --stop", flush=True)
+        return 1
+    Gtk.init([])
+    x = X11()
+    x.open()
+    shortcut = GnomeShortcut(trigger_command())
+    keyboard = _FakeKeyboard(shortcut)
+    app = WaylandController(x, shortcut, keyboard)
+    clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    snap: dict = {}
+
+    def pump(seconds: float, until=None) -> bool:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            while Gtk.events_pending():
+                Gtk.main_iteration_do(False)
+            if until is not None and until():
+                return True
+            time.sleep(0.01)
+        return until() if until is not None else True
+
+    try:
+        names = app._target_names(time.monotonic() + 1.0)
+        if classify_names(names) == "image" and choose_mime(names):
+            got = app._selection_bytes(choose_mime(names), time.monotonic() + 1.5)
+            snap["png"] = got[1] if got else None
+        else:
+            for candidate in ("UTF8_STRING", "text/plain"):
+                if any(n.lower() == candidate.lower() for n in names):
+                    got = app._selection_bytes(candidate, time.monotonic() + 0.8)
+                    if got and got[1]:
+                        snap["text"] = got[1].decode("utf-8", "replace")
+                        break
+        print("snapshot", "png" if snap.get("png") else "text" if "text" in snap else "empty", flush=True)
+
+        shortcut.install()
+        app.start()
+        _assert(_gsettings_binding() == "", "shortcut installed released", failures)
+
+        image = Image.new("RGBA", (360, 220), (20, 40, 200, 255))
+        pixbuf, data = pil_to_pixbuf(image)
+        clip.set_image(pixbuf)
+        app._clip_hold = (pixbuf, data)
+        pump(2.0, lambda: shortcut.armed is True)
+        _assert(shortcut.armed is True, "image on the clipboard arms Ctrl+V", failures)
+        _assert(_gsettings_binding() == CTRL_V_ACCEL, f"GNOME binding is {CTRL_V_ACCEL}", failures)
+
+        clip.set_text("PA_SELFTEST_TEXT", -1)
+        pump(2.0, lambda: shortcut.armed is False)
+        _assert(shortcut.armed is False, "text on the clipboard releases Ctrl+V", failures)
+        _assert(_gsettings_binding() == "", "GNOME binding cleared for text", failures)
+
+        keyboard.typed = 0
+        app._on_trigger()
+        pump(1.5, lambda: not app.delivering)
+        _assert(keyboard.typed == 1, "stray trigger on text passes Ctrl+V on", failures)
+
+        clip.set_image(pixbuf)
+        pump(2.0, lambda: shortcut.armed is True)
+        app._on_trigger()
+        pump(3.0, lambda: app.ui is not None)
+        ui = app.ui
+        _assert(ui is not None and not ui._closed, "trigger on an image opens the marker", failures)
+        _assert(shortcut.armed is False, "Ctrl+V released while the marker is open", failures)
+        if ui is not None:
+            pump(0.4)
+            ui.screenshot("/tmp/paste-annotate-ui.png")
+            ui.strokes.append(Stroke("arrow", (255, 0, 0), 8, [], (30, 40, 300, 200)))
+            keyboard.typed = 0
+            keyboard.armed_while_typing = False
+            ui.paste()
+            pump(3.0, lambda: keyboard.typed >= 1 and not app.delivering)
+            _assert(keyboard.typed == 1, "Paste types Ctrl+V once", failures)
+            _assert(not keyboard.armed_while_typing, "shortcut was released while typing", failures)
+            got = app._selection_bytes("image/png", time.monotonic() + 1.5)
+            ok_png = bool(got and got[1][:8] == b"\x89PNG\r\n\x1a\n")
+            _assert(ok_png, "clipboard holds the marked PNG", failures)
+            if ok_png:
+                im = Image.open(BytesIO(got[1])).convert("RGBA")
+                px = im.getpixel((165, 120))
+                _assert(px[0] > 180 and px[2] < 120, f"marked PNG has the arrow ({px})", failures)
+            pump(2.0, lambda: shortcut.armed is True)
+            _assert(shortcut.armed is True, "Ctrl+V re-armed for the marked image", failures)
+
+        app._on_trigger()
+        pump(3.0, lambda: app.ui is not None)
+        if app.ui is not None:
+            app.ui.cancel()
+        pump(2.0, lambda: shortcut.armed is True)
+        _assert(shortcut.armed is True, "cancel re-arms Ctrl+V", failures)
+
+        real = PortalKeyboard()
+        _assert(real.available(), "RemoteDesktop portal is present", failures)
+        if os.environ.get("PASTE_ANNOTATE_PORTAL_TEST"):
+            # Opens GNOME's permission dialog on first use. Types nothing.
+            state: dict = {}
+            real.with_session(lambda ok: state.setdefault("ok", ok))
+            pump(60.0, lambda: "ok" in state)
+            _assert(state.get("ok") is True, "portal keyboard session starts", failures)
+            _assert(PORTAL_TOKEN_PATH.exists(), "portal restore token saved", failures)
+            real.close()
+    except Exception:
+        traceback.print_exc()
+        failures.append("wayland self-test crashed")
+    finally:
+        if app.ui is not None and not app.ui._closed:
+            app.ui.cancel()
+        if snap.get("png"):
+            pb, raw = pil_to_pixbuf(Image.open(BytesIO(snap["png"])))
+            clip.set_image(pb)
+            app._clip_hold = (pb, raw)
+        elif "text" in snap:
+            clip.set_text(snap["text"], -1)
+        clip.store()
+        pump(0.3)
+        shortcut.remove()
+        _assert(KEYBINDING_PATH not in Gio.Settings.new(MEDIA_KEYS_SCHEMA).get_strv("custom-keybindings"),
+                "shortcut removed on exit", failures)
+        x.close()
+    if failures:
+        print(f"{len(failures)} failure(s)", flush=True)
+        return 1
+    print("SELF-TEST PASSED", flush=True)
+    return 0
+
+
 def run_self_test() -> int:
     os.environ["PASTE_ANNOTATE_DEBUG"] = "1"
     failures: list[str] = []
     _test_draw(failures)
-    if os.environ.get("XDG_SESSION_TYPE") == "wayland" and not os.environ.get("DISPLAY"):
-        print("no X display")
-        return 1
+    if is_wayland_session():
+        return run_wayland_self_test(failures)
     import subprocess
 
     copyq = subprocess.run(["copyq", "disable"], check=False)
@@ -2003,7 +2733,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--status", action="store_true", help="print whether it is running")
     parser.add_argument("--replace", action="store_true", help="restart if one is already running")
     parser.add_argument("--self-test", action="store_true", help="run the grab, paste, and drawing checks")
+    parser.add_argument("--trigger", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.trigger:
+        print("--trigger takes no other options", file=sys.stderr)
+        return 2
     if args.self_test:
         return run_self_test()
     if args.status:
@@ -2014,10 +2748,14 @@ def main(argv: list[str]) -> int:
         print("not running")
         return 1
     if args.stop:
-        if stop_running():
-            print("stopped")
-            return 0
-        print("not running")
+        stopped = stop_running()
+        if is_wayland_session():
+            # A killed helper cannot remove its GNOME shortcut itself.
+            try:
+                remove_gnome_shortcut()
+            except Exception as exc:
+                log(f"shortcut cleanup failed: {exc}")
+        print("stopped" if stopped else "not running")
         return 0
     if args.replace:
         stop_running()

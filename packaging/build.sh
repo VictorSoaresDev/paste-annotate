@@ -2,7 +2,7 @@
 # Build paste-annotate_<version>_all.deb in the current directory.
 set -eu
 cd "$(dirname "$0")/.."
-version=${1:-1.0.1}
+version=${1:-1.1.0}
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 
@@ -14,6 +14,8 @@ cp packaging/paste-annotate-autostart.desktop "$root/etc/xdg/autostart/paste-ann
 chmod 644 "$root/usr/share/applications/paste-annotate.desktop" "$root/etc/xdg/autostart/paste-annotate.desktop"
 cp packaging/postinst "$root/DEBIAN/postinst"
 chmod 755 "$root/DEBIAN/postinst"
+cp packaging/prerm "$root/DEBIAN/prerm"
+chmod 755 "$root/DEBIAN/prerm"
 find "$root" -type d -exec chmod 755 {} \;
 
 size=$(du -sk "$root" | awk '{print $1}')
@@ -29,7 +31,7 @@ Maintainer: VictorSoaresDev <cvictorsda@gmail.com>
 Homepage: https://github.com/VictorSoaresDev/paste-annotate
 Description: Draw on an image before Ctrl+V pastes it
  Opens a marker when Ctrl+V would paste an image, then pastes the marked image.
- Text pastes are replayed. Requires an Xorg session.
+ Text pastes are replayed. Works on Xorg and on GNOME Wayland.
 EOF
 
 out=${2:-/tmp/paste-annotate_${version}_all.deb}
